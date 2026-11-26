@@ -1,0 +1,82 @@
+# Checks InnSTANT's public endpoints every 5 minutes. When anything fails, an
+# issue titled "DOWN" is opened (and assigned) — one notification per outage,
+# not one per run — and it is closed automatically once everything answers
+# again. Only public URLs live here: no secrets.
+name: uptime
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check endpoints
+        id: check
+        run: |
+          set -u
+          failures=""
+          check() { # URL EXPECTED_STATUS [TEXT_IN_BODY]
+            code=$(curl -s -o /tmp/body -w '%{http_code}' --max-time 20 --retry 2 --retry-delay 10 --retry-all-errors "$1" || true)
+            if [ "$code" != "$2" ] || { [ -n "${3:-}" ] && ! grep -q -- "$3" /tmp/body; }; then
+              echo "::error::$1 answered $code (expected $2${3:+ containing \"$3\"})"
+              failures="$failures- $1 answered **$code** (expected $2)"$'\n'
+            else
+              echo "ok  $code  $1"
+            fi
+          }
+          # Production
+          check https://innstant.in/                        200 "Innstant"
+          check https://www.innstant.in/                    301
+          check https://innstant.in/status/                 200
+          check https://innstant.in/api/v1/public/status    200 "generatedAt"
+          check https://app.innstant.in/                    200
+          check https://app.innstant.in/api/v1/health       200 '"status":true'
+          check https://console.innstant.in/                200
+          # Demo (the website's "See the demo" button)
+          check https://demo.innstant.in/                   200
+          check https://demo-app.innstant.in/api/v1/health  200 '"status":true'
+          {
+            echo "failures<<EOF"
+            printf '%s' "$failures"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the DOWN issue
+        if: steps.check.outputs.failures != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAILURES: ${{ steps.check.outputs.failures }}
+        run: |
+          open=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label down --json number --jq '.[0].number // empty')
+          body="Checked at $(date -u '+%Y-%m-%d %H:%M UTC'):"$'\n\n'"$FAILURES"$'\n'"Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ -z "$open" ]; then
+            gh label create down --color B60205 -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+            gh issue create -R "$GITHUB_REPOSITORY" --title "DOWN: InnSTANT endpoint failing" --label down --assignee amitcse09 --body "$body"
+          else
+            # One comment per hour at most while it stays down.
+            last=$(gh issue view "$open" -R "$GITHUB_REPOSITORY" --json comments --jq '.comments[-1].createdAt // empty')
+            if [ -z "$last" ] || [ $(( $(date +%s) - $(date -d "$last" +%s) )) -ge 3600 ]; then
+              gh issue comment "$open" -R "$GITHUB_REPOSITORY" --body "Still failing. $body"
+            fi
+          fi
+
+      - name: Close the DOWN issue when everything is back
+        if: steps.check.outputs.failures == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in $(gh issue list -R "$GITHUB_REPOSITORY" --state open --label down --json number --jq '.[].number'); do
+            gh issue close "$n" -R "$GITHUB_REPOSITORY" --comment "Back up — all endpoints answered at $(date -u '+%Y-%m-%d %H:%M UTC')."
+          done
